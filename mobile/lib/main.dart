@@ -92,6 +92,14 @@ class _HomePageState extends State<HomePage> {
         ),
       );
 
+  Widget _sleepButton(BuildContext context) => SizedBox(
+        width: double.infinity,
+        child: _SecondaryButton(
+          label: "Why won't it sleep?",
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SleepPage(node: node))),
+        ),
+      );
+
   Widget _findButton(BuildContext context) => SizedBox(
         width: double.infinity,
         child: _SecondaryButton(
@@ -576,6 +584,8 @@ class _HomePageState extends State<HomePage> {
       const SizedBox(height: 10),
       _downloadButton(context),
       const SizedBox(height: 10),
+      _sleepButton(context),
+      const SizedBox(height: 10),
       _updateCenterButton(context),
       const SizedBox(height: 10),
       for (final s in node.nearby) ...[
@@ -648,6 +658,8 @@ class _HomePageState extends State<HomePage> {
       _findButton(context),
       const SizedBox(height: 12),
       _downloadButton(context),
+      const SizedBox(height: 12),
+      _sleepButton(context),
       const SizedBox(height: 12),
       _updateCenterButton(context),
       const SizedBox(height: 12),
@@ -4371,6 +4383,110 @@ class _DownloadPageState extends State<DownloadPage> {
               ),
             const SizedBox(height: 12),
           ],
+      ]),
+    );
+  }
+}
+
+/* ------------------------------------------------------------ why won't it sleep */
+
+/// What keeps each online PC awake.
+class SleepPage extends StatefulWidget {
+  const SleepPage({super.key, required this.node});
+  final NexusNode node;
+
+  @override
+  State<SleepPage> createState() => _SleepPageState();
+}
+
+class _SleepPageState extends State<SleepPage> {
+  NexusNode get node => widget.node;
+
+  /// Device id → null while checking, a report, or an error text.
+  final _results = <String, Object?>{};
+
+  List<PairedPeer> get _pcs => node.mainFirst(node.paired.where((p) {
+        final k = node.statusOf(p).kind;
+        return p.controllable && (k == StatusKind.verified || k == StatusKind.checking);
+      }));
+
+  @override
+  void initState() {
+    super.initState();
+    for (final p in _pcs) {
+      _check(p);
+    }
+  }
+
+  Future<void> _check(PairedPeer p) async {
+    setState(() => _results[p.id] = null);
+    Object? r;
+    try {
+      final v = await node.ask(p, {'op': 'sleepwhy'});
+      r = v['report'] is Map ? (v['report'] as Map).cast<String, dynamic>() : 'That PC needs Nexus build 50 or newer';
+    } catch (e) {
+      r = e is NexusError ? e.message : '$e';
+    }
+    if (mounted) setState(() => _results[p.id] = r);
+  }
+
+  static String _secs(num s) {
+    if (s < 90) return '${s.round()} s';
+    if (s < 5400) return '${(s / 60).round()} min';
+    return '${(s / 3600).toStringAsFixed(1)} h';
+  }
+
+  static String _after(Object? a) => a == null ? 'unknown' : (a == 0 ? 'never' : 'after ${_secs(a as num)}');
+
+  @override
+  Widget build(BuildContext context) {
+    final pcs = _pcs;
+    return Scaffold(
+      backgroundColor: bg,
+      appBar: AppBar(backgroundColor: bg, foregroundColor: white, title: const Text("Why won't it sleep?")),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        if (pcs.isEmpty) const Text('No PC is online right now.', style: TextStyle(color: off)),
+        for (final p in pcs)
+          _Box(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(
+                  child: Text(node.isMain(p) ? '★ ${p.name}' : p.name,
+                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                ),
+                _SecondaryButton(label: 'Check again', onPressed: () => _check(p)),
+              ]),
+              const SizedBox(height: 6),
+              ...switch (_results[p.id]) {
+                null => [const Text('Checking…')],
+                String e => [Text(e, style: const TextStyle(color: bad))],
+                Map<String, dynamic> r => [
+                    Text('${r['summary'] ?? ''}',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            color: (r['after_ac'] == 0 ||
+                                    ((r['reasons'] as List?) ?? const []).any((x) => x is Map && x['keeps'] == 'pc'))
+                                ? bad
+                                : online)),
+                    const SizedBox(height: 4),
+                    Text(
+                        'Windows sleep: ${_after(r['after_ac'])} plugged in, ${_after(r['after_dc'])} on battery · '
+                        'last used ${_secs((r['idle'] as num?) ?? 0)} ago',
+                        style: const TextStyle(fontSize: 12.5)),
+                    for (final x in ((r['reasons'] as List?) ?? const []).whereType<Map>())
+                      Text(
+                          '⚠ ${x['who']}${'${x['why'] ?? ''}'.isEmpty ? '' : ' — ${x['why']}'} '
+                          '(${x['keeps'] == 'pc' ? 'stops sleep' : 'keeps the screen on'})',
+                          style: TextStyle(fontSize: 13, color: x['keeps'] == 'pc' ? bad : white)),
+                    if (r['full'] != true)
+                      const Text(
+                          "To see which programs keep it awake, open Nexus on that PC and press Set up in \"Why won't it sleep?\" once.",
+                          style: TextStyle(fontSize: 12, color: off)),
+                  ],
+                _ => [const Text('?')],
+              },
+            ]),
+          ),
       ]),
     );
   }

@@ -2193,8 +2193,8 @@ class NexusNode extends ChangeNotifier {
     } else if (first['op'] == 'wu') {
       c.send({'error': 'Phones have no Windows Update'});
       c.close();
-    } else if (first['op'] == 'download' || first['op'] == 'downloads' || first['op'] == 'dlcancel') {
-      c.send({'error': 'Downloads run on PCs'});
+    } else if (first['op'] == 'download' || first['op'] == 'downloads' || first['op'] == 'dlcancel' || first['op'] == 'sleepwhy') {
+      c.send({'error': 'Only PCs can do that'});
       c.close();
     } else if (first['op'] == 'auto') {
       c.send({'error': 'Automations run on computers, not on phones'});
