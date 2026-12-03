@@ -206,6 +206,8 @@ pub struct NexusApp {
     find: Option<FindFiles>,
     /// The "Download on a PC" window, while it's open.
     dl: Option<DlWindow>,
+    /// The "Sleep check" window's results by device id (None = checking), while it's open.
+    sleep: Option<SleepResults>,
     browser: Option<Browser>,
     screens: Vec<ScreenView>,
     fullscreen_on: bool,
@@ -280,6 +282,10 @@ enum Action {
     DlCancel(String, u64),
     /// Open this PC's Downloads folder.
     OpenDownloads,
+    /// Open (true) or close "Sleep check".
+    SleepOpen(bool),
+    /// Check why a PC (this one or another) won't sleep.
+    SleepCheck(String),
     /// Open (true) or close "Find a file".
     FindOpen(bool),
     /// Search every online device for this name.
@@ -325,6 +331,7 @@ impl NexusApp {
             upd: None,
             find: None,
             dl: None,
+            sleep: None,
             browser: None,
             screens: Vec::new(),
             fullscreen_on: false,
@@ -620,6 +627,49 @@ impl NexusApp {
             Action::DlOpen(false) => {
                 if let Some(w) = self.dl.take() {
                     w.alive.store(false, Ordering::Relaxed);
+                }
+            }
+            Action::SleepOpen(true) => {
+                if self.sleep.is_none() {
+                    self.sleep = Some(Arc::new(Mutex::new(std::collections::HashMap::new())));
+                    let mut ids = vec![self.me.id.clone()];
+                    for (peer, _) in crate::clipboard::online_targets(&self.shared) {
+                        if !matches!(peer.os.as_str(), "Android" | "iOS") {
+                            ids.push(peer.id);
+                        }
+                    }
+                    for id in ids {
+                        self.apply(Action::SleepCheck(id));
+                    }
+                }
+            }
+            Action::SleepOpen(false) => self.sleep = None,
+            Action::SleepCheck(id) => {
+                if let Some(res) = self.sleep.clone() {
+                    let (me, shared) = (self.me.clone(), self.shared.clone());
+                    if let Ok(mut m) = res.lock() {
+                        m.insert(id.clone(), None);
+                    }
+                    std::thread::spawn(move || {
+                        let r = if id == me.id {
+                            Ok(crate::sleep::check())
+                        } else {
+                            match peer_addr(&shared, &id) {
+                                Some((peer, addr)) => net::ask(&me, &peer, addr, serde_json::json!({ "op": "sleepwhy" }))
+                                    .and_then(|v| {
+                                        serde_json::from_value::<crate::sleep::Report>(v["report"].clone())
+                                            .map_err(|_| "That PC needs Nexus build 50 or newer".to_string())
+                                    }),
+                                None => Err("That PC is not reachable right now".into()),
+                            }
+                        };
+                        if let Ok(mut m) = res.lock() {
+                            m.insert(id, Some(r));
+                        }
+                        if let Some(c) = REPAINT.get() {
+                            c.request_repaint();
+                        }
+                    });
                 }
             }
             Action::OpenDownloads => {
@@ -1441,6 +1491,9 @@ impl eframe::App for NexusApp {
         if self.find.is_some() {
             self.find_window(ctx, &mut actions);
         }
+        if self.sleep.is_some() {
+            self.sleep_window(ctx, &rows, &mut actions);
+        }
         if self.dl.is_some() {
             self.dl_window(ctx, &rows, &mut actions);
         }
@@ -1560,6 +1613,9 @@ impl NexusApp {
                         }
                         if ui.add(secondary("Download on a PC")).clicked() {
                             actions.push(Action::DlOpen(true));
+                        }
+                        if ui.add(secondary("Why won't it sleep?")).clicked() {
+                            actions.push(Action::SleepOpen(true));
                         }
                         if online > 0 && ui.add(secondary("Watch all screens")).clicked() {
                             actions.push(Action::ViewAllScreens);
@@ -1684,6 +1740,10 @@ impl NexusApp {
                 ui.add_space(6.0);
                 if ui.add(secondary("Download on a PC").min_size(Vec2::new(ui.available_width(), 32.0))).clicked() {
                     actions.push(Action::DlOpen(true));
+                }
+                ui.add_space(6.0);
+                if ui.add(secondary("Why won't it sleep?").min_size(Vec2::new(ui.available_width(), 32.0))).clicked() {
+                    actions.push(Action::SleepOpen(true));
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new("Coming next: Floating screen · Better wake").size(12.0));
@@ -2106,6 +2166,100 @@ impl NexusApp {
             });
         if !open {
             actions.push(Action::ShowDetails(None));
+        }
+    }
+
+    /// "Why won't it sleep?": what keeps this PC and every online PC awake.
+    fn sleep_window(&mut self, ctx: &egui::Context, rows: &[Row], actions: &mut Vec<Action>) {
+        let Some(res) = self.sleep.clone() else { return };
+        let results = res.lock().map(|m| m.clone()).unwrap_or_default();
+        let mut pcs: Vec<(String, String)> = vec![(self.me.id.clone(), format!("{} (this PC)", self.my_label()))];
+        for r in rows {
+            if !matches!(r.peer.os.as_str(), "Android" | "iOS") && results.contains_key(&r.peer.id) {
+                pcs.push((r.peer.id.clone(), r.peer.name.clone()));
+            }
+        }
+        let setting_up = winupdate::setting_up();
+        let mut open = true;
+        egui::Window::new(RichText::new("Why won't it sleep?").size(18.0).strong())
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .open(&mut open)
+            .frame(box_frame().inner_margin(Margin::same(20.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    for (id, name) in &pcs {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(name).size(16.0).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let busy = matches!(results.get(id), Some(None));
+                                if ui.add_enabled(!busy, secondary("Check again")).clicked() {
+                                    actions.push(Action::SleepCheck(id.clone()));
+                                }
+                            });
+                        });
+                        match results.get(id) {
+                            None | Some(None) => {
+                                ui.label("Checking…");
+                            }
+                            Some(Some(Err(e))) => {
+                                ui.label(RichText::new(e).color(BAD));
+                            }
+                            Some(Some(Ok(r))) => {
+                                let blocked = r.after_ac == Some(0) || r.reasons.iter().any(|x| x.keeps == "pc");
+                                ui.label(
+                                    RichText::new(&r.summary).size(14.5).strong().color(if blocked { BAD } else { ONLINE }),
+                                );
+                                let after = |a: Option<u64>| match a {
+                                    Some(0) => "never".to_string(),
+                                    Some(s) => format!("after {}", human_secs(s)),
+                                    None => "unknown".to_string(),
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Windows sleep: {} plugged in, {} on battery · last used {} ago",
+                                        after(r.after_ac),
+                                        after(r.after_dc),
+                                        human_secs(r.idle)
+                                    ))
+                                    .size(12.5),
+                                );
+                                for x in &r.reasons {
+                                    let what = if x.keeps == "pc" { "stops sleep" } else { "keeps the screen on" };
+                                    let why = if x.why.is_empty() { String::new() } else { format!(" — {}", x.why) };
+                                    ui.label(
+                                        RichText::new(format!("⚠ {}{why} ({what})", x.who))
+                                            .size(13.0)
+                                            .color(if x.keeps == "pc" { BAD } else { TEXT }),
+                                    );
+                                }
+                                if !r.full {
+                                    if *id == self.me.id {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("To see which programs keep it awake, Windows needs your OK once:")
+                                                    .size(12.5),
+                                            );
+                                            if ui.add_enabled(!setting_up, primary(if setting_up { "Setting up…" } else { "Set up" })).clicked() {
+                                                winupdate::set_up_in_background();
+                                            }
+                                        });
+                                    } else {
+                                        ui.label(
+                                            RichText::new("To see which programs keep it awake, open Nexus on that PC and press Set up in \"Why won't it sleep?\" once.")
+                                                .size(12.5),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ui.separator();
+                    }
+                });
+            });
+        if !open {
+            actions.push(Action::SleepOpen(false));
         }
     }
 
@@ -3445,6 +3599,15 @@ fn remote_key_name(key: egui::Key, m: egui::Modifiers) -> Option<String> {
     None
 }
 
+/// "40 s", "12 min", "3.5 h".
+fn human_secs(secs: u64) -> String {
+    match secs {
+        0..=89 => format!("{secs} s"),
+        s if s < 5400 => format!("{} min", (s + 30) / 60),
+        s => format!("{:.1} h", s as f64 / 3600.0),
+    }
+}
+
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes as f64;
@@ -3718,6 +3881,9 @@ fn activity_lines(r: &Row) -> Vec<String> {
     }
     out
 }
+
+/// "Why won't it sleep?" results by device id (None = still checking).
+type SleepResults = Arc<Mutex<std::collections::HashMap<String, Option<Result<crate::sleep::Report, String>>>>>;
 
 /// The "Download on a PC" window's state.
 #[derive(Default)]

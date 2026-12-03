@@ -218,10 +218,12 @@ pub fn set_up() -> Result<(), String> {
          [IO.File]::WriteAllText(\"$d\\install.ps1\", [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}'))); \
          $xml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); \
          Register-ScheduledTask -TaskName '{TASK}' -Xml $xml -Force | Out-Null; \
+         {}; \
          $k = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU'; New-Item -Path $k -Force | Out-Null; \
          Set-ItemProperty -Path $k -Name NoAutoRebootWithLoggedOnUsers -Type DWord -Value 1",
         b64(INSTALL_SCRIPT),
-        b64(&xml)
+        b64(&xml),
+        crate::sleep::setup_script()
     );
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
@@ -256,8 +258,8 @@ pub fn set_up_in_background() {
     }
     std::thread::spawn(|| {
         let note = match set_up() {
-            Ok(()) => "Set up — updates can now be installed from any of your devices, and Windows won't restart \
-                       by itself while you're signed in."
+            Ok(()) => "Set up — updates can now be installed from any of your devices, Windows won't restart \
+                       by itself while you're signed in, and Sleep check can list the programs keeping it awake."
                 .to_string(),
             Err(e) => e,
         };

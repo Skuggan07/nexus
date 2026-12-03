@@ -589,6 +589,11 @@ fn screen_serve(mut c: Conn, me: &Arc<Identity>, shared: &SharedState, dir: &Pat
             let _ = c.send_val(&serde_json::json!({ "op": "ok" }));
             return;
         }
+        Some("sleepwhy") => {
+            let report = crate::sleep::check();
+            let _ = c.send_val(&serde_json::json!({ "op": "sleepwhy", "report": report }));
+            return;
+        }
         Some("update") => {
             let who = peer_name(shared, &id);
             let reply = match crate::update::update_remote() {

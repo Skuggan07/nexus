@@ -14,6 +14,7 @@ mod labels;
 mod monitor;
 mod net;
 mod screen;
+mod sleep;
 mod state;
 mod store;
 mod sysstats;
