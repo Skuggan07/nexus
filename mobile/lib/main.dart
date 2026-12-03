@@ -4480,6 +4480,19 @@ class _SleepPageState extends State<SleepPage> {
     if (mounted) setState(() => _results[p.id] = r);
   }
 
+  /// Tells Windows on that PC to ignore (or stop ignoring) one thing.
+  Future<void> _ignore(PairedPeer p, Map x, bool on) async {
+    setState(() => _results[p.id] = null);
+    Object? r;
+    try {
+      final v = await node.ask(p, {'op': 'sleepignore', 'kind': x['kind'], 'who': x['who'], 'on': on});
+      r = v['report'] is Map ? (v['report'] as Map).cast<String, dynamic>() : 'That PC needs Nexus build 52 or newer';
+    } catch (e) {
+      r = e is NexusError ? e.message : '$e';
+    }
+    if (mounted) setState(() => _results[p.id] = r);
+  }
+
   static String _secs(num s) {
     if (s < 90) return '${s.round()} s';
     if (s < 5400) return '${(s / 60).round()} min';
@@ -4524,10 +4537,31 @@ class _SleepPageState extends State<SleepPage> {
                         'last used ${_secs((r['idle'] as num?) ?? 0)} ago',
                         style: const TextStyle(fontSize: 12.5)),
                     for (final x in ((r['reasons'] as List?) ?? const []).whereType<Map>())
-                      Text(
-                          '⚠ ${x['who']}${'${x['why'] ?? ''}'.isEmpty ? '' : ' — ${x['why']}'} '
-                          '(${x['keeps'] == 'pc' ? 'stops sleep' : 'keeps the screen on'})',
-                          style: TextStyle(fontSize: 13, color: x['keeps'] == 'pc' ? bad : white)),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Row(children: [
+                          Expanded(
+                            child: Text(
+                                '⚠ ${x['who']}${'${x['why'] ?? ''}'.isEmpty ? '' : ' — ${x['why']}'} '
+                                '(${x['keeps'] == 'pc' ? 'stops sleep' : 'keeps the screen on'})',
+                                style: TextStyle(fontSize: 13, color: x['keeps'] == 'pc' ? bad : white)),
+                          ),
+                          if (r['can_ignore'] == true && '${x['kind'] ?? ''}'.isNotEmpty)
+                            _SecondaryButton(label: 'Ignore', onPressed: () => _ignore(p, x, true)),
+                        ]),
+                      ),
+                    for (final x in ((r['ignored'] as List?) ?? const []).whereType<Map>())
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Row(children: [
+                          Expanded(child: Text('Ignored: ${x['who']}', style: const TextStyle(fontSize: 12.5))),
+                          _SecondaryButton(label: 'Stop ignoring', onPressed: () => _ignore(p, x, false)),
+                        ]),
+                      ),
+                    if (r['full'] == true && r['can_ignore'] != true)
+                      const Text(
+                          "To use Ignore, press Set up in \"Why won't it sleep?\" on that PC once more.",
+                          style: TextStyle(fontSize: 12, color: off)),
                     if (r['full'] != true)
                       const Text(
                           "To see which programs keep it awake, open Nexus on that PC and press Set up in \"Why won't it sleep?\" once.",
