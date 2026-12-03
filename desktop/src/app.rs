@@ -286,6 +286,9 @@ enum Action {
     SleepOpen(bool),
     /// Check why a PC (this one or another) won't sleep.
     SleepCheck(String),
+    /// Tell Windows on a PC to ignore (true) or stop ignoring something that keeps it
+    /// awake: (device id, kind, name, ignore).
+    SleepIgnore(String, String, String, bool),
     /// Open (true) or close "Find a file".
     FindOpen(bool),
     /// Search every online device for this name.
@@ -644,6 +647,39 @@ impl NexusApp {
                 }
             }
             Action::SleepOpen(false) => self.sleep = None,
+            Action::SleepIgnore(id, kind, who, on) => {
+                if let Some(res) = self.sleep.clone() {
+                    let (me, shared) = (self.me.clone(), self.shared.clone());
+                    if let Ok(mut m) = res.lock() {
+                        m.insert(id.clone(), None);
+                    }
+                    std::thread::spawn(move || {
+                        let r = if id == me.id {
+                            crate::sleep::ignore(&kind, &who, on).map(|()| crate::sleep::check())
+                        } else {
+                            match peer_addr(&shared, &id) {
+                                Some((peer, addr)) => net::ask(
+                                    &me,
+                                    &peer,
+                                    addr,
+                                    serde_json::json!({ "op": "sleepignore", "kind": kind, "who": who, "on": on }),
+                                )
+                                .and_then(|v| {
+                                    serde_json::from_value::<crate::sleep::Report>(v["report"].clone())
+                                        .map_err(|_| "That PC needs Nexus build 52 or newer".to_string())
+                                }),
+                                None => Err("That PC is not reachable right now".into()),
+                            }
+                        };
+                        if let Ok(mut m) = res.lock() {
+                            m.insert(id, Some(r));
+                        }
+                        if let Some(c) = REPAINT.get() {
+                            c.request_repaint();
+                        }
+                    });
+                }
+            }
             Action::SleepCheck(id) => {
                 if let Some(res) = self.sleep.clone() {
                     let (me, shared) = (self.me.clone(), self.shared.clone());
@@ -2228,11 +2264,45 @@ impl NexusApp {
                                 for x in &r.reasons {
                                     let what = if x.keeps == "pc" { "stops sleep" } else { "keeps the screen on" };
                                     let why = if x.why.is_empty() { String::new() } else { format!(" — {}", x.why) };
-                                    ui.label(
-                                        RichText::new(format!("⚠ {}{why} ({what})", x.who))
-                                            .size(13.0)
-                                            .color(if x.keeps == "pc" { BAD } else { TEXT }),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("⚠ {}{why} ({what})", x.who))
+                                                .size(13.0)
+                                                .color(if x.keeps == "pc" { BAD } else { TEXT }),
+                                        );
+                                        if r.can_ignore
+                                            && crate::sleep::safe_name(&x.kind, &x.who)
+                                            && ui
+                                                .add(secondary("Ignore"))
+                                                .on_hover_text("Tell Windows to let this PC sleep even while this is running")
+                                                .clicked()
+                                        {
+                                            actions.push(Action::SleepIgnore(id.clone(), x.kind.clone(), x.who.clone(), true));
+                                        }
+                                    });
+                                }
+                                for x in &r.ignored {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("Ignored: {}", x.who)).size(12.5));
+                                        if ui.add(secondary("Stop ignoring")).clicked() {
+                                            actions.push(Action::SleepIgnore(id.clone(), x.kind.clone(), x.who.clone(), false));
+                                        }
+                                    });
+                                }
+                                if r.full && !r.can_ignore {
+                                    if *id == self.me.id {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("To use Ignore, press Set up once more:").size(12.5));
+                                            if ui.add_enabled(!setting_up, primary(if setting_up { "Setting up…" } else { "Set up" })).clicked() {
+                                                winupdate::set_up_in_background();
+                                            }
+                                        });
+                                    } else {
+                                        ui.label(
+                                            RichText::new("To use Ignore, press Set up in \"Why won't it sleep?\" on that PC once more.")
+                                                .size(12.5),
+                                        );
+                                    }
                                 }
                                 if !r.full {
                                     if *id == self.me.id {

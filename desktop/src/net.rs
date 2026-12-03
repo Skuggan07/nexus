@@ -589,6 +589,21 @@ fn screen_serve(mut c: Conn, me: &Arc<Identity>, shared: &SharedState, dir: &Pat
             let _ = c.send_val(&serde_json::json!({ "op": "ok" }));
             return;
         }
+        Some("sleepignore") => {
+            let s = |k: &str| start.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let on = start.get("on").and_then(|x| x.as_bool()).unwrap_or(true);
+            let who = peer_name(shared, &id);
+            let reply = match crate::sleep::ignore(&s("kind"), &s("who"), on) {
+                Ok(()) => {
+                    let verb = if on { "ignore" } else { "stop ignoring" };
+                    lock(shared).log(format!("{who} told Windows to {verb} {} for sleep", s("who")));
+                    serde_json::json!({ "op": "sleepwhy", "report": crate::sleep::check() })
+                }
+                Err(e) => serde_json::json!({ "error": e }),
+            };
+            let _ = c.send_val(&reply);
+            return;
+        }
         Some("sleepwhy") => {
             let report = crate::sleep::check();
             let _ = c.send_val(&serde_json::json!({ "op": "sleepwhy", "report": report }));

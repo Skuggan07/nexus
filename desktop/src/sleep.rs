@@ -23,6 +23,9 @@ pub struct Reason {
     pub why: String,
     /// What it keeps awake: "pc" (stops sleep) or "screen" (keeps the screen on).
     pub keeps: String,
+    /// What Windows calls it: "PROCESS", "SERVICE" or "DRIVER" (needed to ignore it).
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// The answer to "why won't it sleep?". Sent to other devices as JSON.
@@ -46,6 +49,12 @@ pub struct Report {
     /// A short summary in plain words.
     #[serde(default)]
     pub summary: String,
+    /// Things Windows has been told to ignore ("Ignore" in Nexus).
+    #[serde(default)]
+    pub ignored: Vec<Reason>,
+    /// Whether "Ignore" works here (needs the Set up from build 52 or newer).
+    #[serde(default)]
+    pub can_ignore: bool,
 }
 
 /// The last two hex numbers in `powercfg /query` output: the plugged-in and battery
@@ -101,7 +110,7 @@ pub fn parse_requests(text: &str) -> Vec<Reason> {
                 last = None;
                 continue;
             }
-            out.push(Reason { who, why: String::new(), keeps: k.into() });
+            out.push(Reason { who, why: String::new(), keeps: k.into(), kind: kind.to_string() });
             last = Some(out.len() - 1);
         } else if let Some(i) = last {
             if out[i].why.is_empty() {
@@ -110,6 +119,52 @@ pub fn parse_requests(text: &str) -> Vec<Reason> {
         }
     }
     out
+}
+
+/// Reads `powercfg /requestsoverride` output: "[PROCESS]", "[SERVICE]" and "[DRIVER]"
+/// sections, each listing "name SYSTEM DISPLAY …".
+pub fn parse_overrides(text: &str) -> Vec<Reason> {
+    const REQ: [&str; 4] = ["SYSTEM", "DISPLAY", "AWAYMODE", "EXECUTION"];
+    let mut out = Vec::new();
+    let mut kind = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(k) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            kind = match k {
+                "PROCESS" => "PROCESS",
+                "SERVICE" => "SERVICE",
+                "DRIVER" => "DRIVER",
+                _ => "",
+            };
+            continue;
+        }
+        if kind.is_empty() || line.is_empty() {
+            continue;
+        }
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let mut keeps = "screen";
+        while let Some(w) = words.last() {
+            if !REQ.contains(w) {
+                break;
+            }
+            if *w != "DISPLAY" {
+                keeps = "pc";
+            }
+            words.pop();
+        }
+        if words.is_empty() {
+            continue;
+        }
+        out.push(Reason { who: words.join(" "), why: String::new(), keeps: keeps.into(), kind: kind.into() });
+    }
+    out
+}
+
+/// Whether a name can be handed to Windows safely (no quotes or line breaks).
+pub fn safe_name(kind: &str, who: &str) -> bool {
+    matches!(kind, "PROCESS" | "SERVICE" | "DRIVER")
+        && !who.trim().is_empty()
+        && who.len() <= 200
+        && !who.chars().any(|c| c == '"' || c == '|' || c.is_control())
 }
 
 fn minutes(secs: u64) -> String {
@@ -204,9 +259,37 @@ pub fn check() -> Report {
                 x.why = "Someone is watching this screen from Nexus".into();
             }
         }
+        if let Ok(bytes) = std::fs::read(std::path::Path::new(FOLDER).join("overrides.txt")) {
+            r.ignored = parse_overrides(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}'));
+        }
+        // Windows may still list what it now ignores; it no longer blocks sleep.
+        let ignored = r.ignored.clone();
+        r.reasons.retain(|x| !ignored.iter().any(|i| i.kind == x.kind && i.who.eq_ignore_ascii_case(&x.who)));
     }
+    r.can_ignore = std::path::Path::new(FOLDER).join("ignore").is_dir();
     summarize(&mut r, on_battery());
     r
+}
+
+/// Tells Windows to ignore (or stop ignoring) one thing that keeps the PC awake. The
+/// system task does it the next time it runs, which `check` starts right away.
+#[cfg(windows)]
+pub fn ignore(kind: &str, who: &str, on: bool) -> Result<(), String> {
+    if !safe_name(kind, who) {
+        return Err("That name can't be ignored".into());
+    }
+    let dir = std::path::Path::new(FOLDER).join("ignore");
+    if !dir.is_dir() {
+        return Err("Press Set up in \"Why won't it sleep?\" on that PC once more first".into());
+    }
+    let line = format!("{}|{kind}|{who}", if on { "add" } else { "remove" });
+    let name = format!("{}-{}.txt", crate::store::now_unix(), std::process::id());
+    std::fs::write(dir.join(name), line).map_err(|e| format!("Could not ask Windows: {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn ignore(_kind: &str, _who: &str, _on: bool) -> Result<(), String> {
+    Err("Only on Windows".into())
 }
 
 #[cfg(not(windows))]
@@ -214,7 +297,24 @@ pub fn check() -> Report {
     Report { summary: "Only on Windows".into(), ..Default::default() }
 }
 
-/// What "Set up" adds: the script and the task that runs it as the system.
+/// The script the system task runs: first apply any "Ignore" / "Stop ignoring" asks
+/// Nexus left in the ignore folder (only well-formed ones), then write what Windows
+/// is ignoring and what keeps the PC awake.
+const SLEEP_SCRIPT: &str = r#"$d = 'C:\ProgramData\NexusUpdate'
+Get-ChildItem -Path "$d\ignore" -Filter *.txt -ErrorAction SilentlyContinue | ForEach-Object {
+  $parts = ((Get-Content -Raw -LiteralPath $_.FullName) -replace '^\uFEFF', '').Trim() -split '\|', 3
+  Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+  if ($parts.Count -eq 3 -and @('PROCESS','SERVICE','DRIVER') -contains $parts[1] -and $parts[2] -notmatch '["|\r\n]' -and $parts[2].Length -le 200) {
+    if ($parts[0] -eq 'add') { & powercfg.exe /requestsoverride $parts[1] $parts[2] SYSTEM DISPLAY AWAYMODE EXECUTION }
+    elseif ($parts[0] -eq 'remove') { & powercfg.exe /requestsoverride $parts[1] $parts[2] }
+  }
+}
+powercfg /requestsoverride | Out-File -FilePath "$d\overrides.txt" -Encoding utf8
+powercfg /requests | Out-File -FilePath "$d\requests.txt" -Encoding utf8
+"#;
+
+/// What "Set up" adds: the script, the folder Nexus leaves "Ignore" asks in (which
+/// signed-in users may write to), and the task that runs the script as the system.
 pub fn setup_script() -> String {
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -225,14 +325,15 @@ pub fn setup_script() -> String {
   <Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{FOLDER}\sleep.ps1"</Arguments></Exec></Actions>
 </Task>"#
     );
-    let ps1 = format!("powercfg /requests | Out-File -FilePath '{FOLDER}\\requests.txt' -Encoding utf8\n");
     use base64::Engine as _;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
     format!(
         "[IO.File]::WriteAllText(\"{FOLDER}\\sleep.ps1\", [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}'))); \
+         New-Item -ItemType Directory -Force -Path '{FOLDER}\\ignore' | Out-Null; \
+         icacls '{FOLDER}\\ignore' /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null; \
          $sx = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); \
          Register-ScheduledTask -TaskName '{TASK}' -Xml $sx -Force | Out-Null",
-        b64(&ps1),
+        b64(SLEEP_SCRIPT),
         b64(&xml)
     )
 }
@@ -267,6 +368,19 @@ mod tests {
         assert!(r[1].who.starts_with("Realtek"));
         assert_eq!(r[2].who, "Windows Update");
         assert!(parse_requests("SYSTEM:\nNone.\n").is_empty());
+        assert_eq!(r[1].kind, "DRIVER");
+    }
+
+    #[test]
+    fn reads_overrides() {
+        let text = "[SERVICE]\n\n[PROCESS]\nchrome.exe DISPLAY\n[DRIVER]\nLegacy Kernel Caller SYSTEM DISPLAY AWAYMODE EXECUTION\n";
+        let r = parse_overrides(text);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].who.as_str(), r[0].kind.as_str(), r[0].keeps.as_str()), ("chrome.exe", "PROCESS", "screen"));
+        assert_eq!((r[1].who.as_str(), r[1].kind.as_str(), r[1].keeps.as_str()), ("Legacy Kernel Caller", "DRIVER", "pc"));
+        assert!(safe_name("DRIVER", "Legacy Kernel Caller"));
+        assert!(!safe_name("DRIVER", "bad\"name"));
+        assert!(!safe_name("FILE", "x"));
     }
 
     #[test]
@@ -278,7 +392,7 @@ mod tests {
             after_ac: Some(600),
             idle: 2000,
             full: true,
-            reasons: vec![Reason { who: "Spotify.exe".into(), why: String::new(), keeps: "pc".into() }],
+            reasons: vec![Reason { who: "Spotify.exe".into(), why: String::new(), keeps: "pc".into(), kind: "PROCESS".into() }],
             ..Default::default()
         };
         summarize(&mut r, false);
