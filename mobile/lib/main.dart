@@ -129,6 +129,52 @@ class _HomePageState extends State<HomePage> {
       return g != 0 ? g : a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
 
+  /// After a reinstall: get the old paired devices back.
+  Widget _restoreBox() => Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: _Box(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Reinstalled Nexus?', style: TextStyle(fontWeight: FontWeight.w800)),
+            const SizedBox(height: 4),
+            const Text(
+                'If “All files access” was on before, your devices can come back without pairing again. '
+                'Turn it on for Nexus, then come back here.',
+                style: TextStyle(fontSize: 13)),
+            const SizedBox(height: 8),
+            _SecondaryButton(
+              label: 'Bring back my devices',
+              onPressed: () async {
+                if (await node.allFilesShared()) {
+                  final ok = await node.restoreAfterReinstall();
+                  if (!ok && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('No saved devices found on this phone — pair them once more.')));
+                  }
+                } else {
+                  await node.askAllFiles();
+                }
+              },
+            ),
+          ]),
+        ),
+      );
+
+  /// While nothing is kept: how to keep paired devices if Nexus is ever reinstalled.
+  Widget _keepHint() => Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: _Box(
+          child: Row(children: [
+            const Expanded(
+              child: Text(
+                  'Turn on “All files access” and your paired devices stay even if you reinstall Nexus.',
+                  style: TextStyle(fontSize: 13)),
+            ),
+            const SizedBox(width: 8),
+            _SecondaryButton(label: 'Turn on', onPressed: () => node.askAllFiles()),
+          ]),
+        ),
+      );
+
   /// A device's name, with a star when it is the main PC.
   String _title(PairedPeer p) => node.isMain(p) ? '★ ${p.name}' : p.name;
 
@@ -554,6 +600,8 @@ class _HomePageState extends State<HomePage> {
             'No devices yet. Open Nexus on your PC, press “+ ADD DEVICE” on one of them, then tap “Pair” on the other.',
           ),
         ),
+      if (peers.isEmpty) _restoreBox(),
+      if (peers.isNotEmpty && !node.kept) _keepHint(),
       for (final (g, members) in _grouped(peers)) ...[
       if (peers.any((p) => p.group.isNotEmpty) || node.myGroup.isNotEmpty) _groupHeader(g, members),
       if (g.isNotEmpty && g == node.myGroup) _thisPhoneRow(context),
@@ -634,6 +682,8 @@ class _HomePageState extends State<HomePage> {
       const SizedBox(height: 14),
       if (peers.isEmpty)
         const _Box(child: Text('No paired devices yet. Press “ALLOW PAIRING” on one device, then “Pair” on the other.')),
+      if (peers.isEmpty) _restoreBox(),
+      if (peers.isNotEmpty && !node.kept) _keepHint(),
       for (final (g, members) in _grouped(peers)) ...[
         if (peers.any((p) => p.group.isNotEmpty) || node.myGroup.isNotEmpty) _groupHeader(g, members),
         if (g.isNotEmpty && g == node.myGroup) _thisPhoneRow(context),

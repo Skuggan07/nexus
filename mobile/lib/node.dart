@@ -572,6 +572,10 @@ class NexusNode extends ChangeNotifier {
     });
     try {
       _dir = await getApplicationSupportDirectory();
+      // Reinstalled? Bring back the old key and paired devices if a copy was kept.
+      if (!await File('${_dir.path}/identity.json').exists() && await _restoreKept()) {
+        addLog('Brought back your paired devices from before Nexus was reinstalled');
+      }
       await _loadIdentity();
       await _loadPeers();
       try {
@@ -596,6 +600,7 @@ class NexusNode extends ChangeNotifier {
       await _refreshRoot();
       await _loadPrefs();
       await _loadMyLabels();
+      unawaited(_keep().then((_) => notifyListeners()));
       _life = _Life(this);
       WidgetsBinding.instance.addObserver(_life!);
       final state = WidgetsBinding.instance.lifecycleState;
@@ -778,6 +783,7 @@ class NexusNode extends ChangeNotifier {
             'main': mainPc,
             'main_t': mainT,
           }));
+      unawaited(_keep());
     } catch (_) {}
   }
 
@@ -1023,6 +1029,7 @@ class NexusNode extends ChangeNotifier {
   Future<void> _saveIdentity(List<int> seed) async {
     await _dir.create(recursive: true);
     await File('${_dir.path}/identity.json').writeAsString(jsonEncode({'secret': toHex(seed), 'name': name}));
+    unawaited(_keep());
   }
 
   Future<void> rename(String newName) async {
@@ -1052,6 +1059,7 @@ class NexusNode extends ChangeNotifier {
     final tmp = File('${_dir.path}/peers.json.tmp');
     await tmp.writeAsString(jsonEncode(paired.map((p) => p.toJson()).toList()));
     await tmp.rename('${_dir.path}/peers.json');
+    unawaited(_keep());
   }
 
   Future<void> _loadPrefs() async {
@@ -1069,6 +1077,7 @@ class NexusNode extends ChangeNotifier {
     try {
       await File('${_dir.path}/prefs.json')
           .writeAsString(jsonEncode({'detailed': detailed, 'share_clipboard': shareClipboard}));
+      unawaited(_keep());
     } catch (_) {}
   }
 
@@ -2006,6 +2015,84 @@ class NexusNode extends ChangeNotifier {
   /// Opens Android's "All files access" switch for Nexus.
   Future<void> askAllFiles() async => _bg('askAllFiles');
 
+  /* ------------------------------------- keep paired devices across reinstalls */
+
+  /// Android deletes an app's own files when it is uninstalled. With "All files
+  /// access" on, Nexus keeps a copy of this phone's key, paired devices and settings
+  /// in a hidden folder on the phone's storage, so a reinstalled Nexus is still the
+  /// same device to your PCs and needs no new pairing.
+  static const _keepFile = '/storage/emulated/0/Nexus/.keep/nexus-keep.json';
+  static const _keptNames = ['identity.json', 'peers.json', 'labels.json', 'prefs.json'];
+
+  /// Whether a copy is kept right now (false until "All files access" is on).
+  bool kept = false;
+
+  Future<void> _keep() async {
+    try {
+      if (!await allFilesShared()) {
+        kept = false;
+        return;
+      }
+      final files = <String, String>{};
+      for (final n in _keptNames) {
+        final f = File('${_dir.path}/$n');
+        if (await f.exists()) files[n] = await f.readAsString();
+      }
+      if (!files.containsKey('identity.json')) return;
+      await Directory('/storage/emulated/0/Nexus/.keep').create(recursive: true);
+      final tmp = File('$_keepFile.tmp');
+      await tmp.writeAsString(jsonEncode({'v': 1, 'files': files}));
+      await tmp.rename(_keepFile);
+      kept = true;
+    } catch (_) {}
+  }
+
+  /// Puts back what [_keep] saved. True if it did.
+  Future<bool> _restoreKept() async {
+    try {
+      if (!await allFilesShared()) return false;
+      final f = File(_keepFile);
+      if (!await f.exists()) return false;
+      final j = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      final files = (j['files'] as Map).cast<String, dynamic>();
+      if (files['identity.json'] is! String) return false;
+      await _dir.create(recursive: true);
+      for (final e in files.entries) {
+        if (_keptNames.contains(e.key) && e.value is String) {
+          await File('${_dir.path}/${e.key}').writeAsString(e.value as String);
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// After a reinstall, once "All files access" is on: bring back the old key and
+  /// paired devices. True if it found and restored them.
+  Future<bool> restoreAfterReinstall() async {
+    if (paired.isNotEmpty || !await _restoreKept()) return false;
+    await _loadIdentity();
+    paired.clear();
+    await _loadPeers();
+    await _loadPrefs();
+    await _loadMyLabels();
+    kept = true;
+    addLog('Brought back your paired devices from before Nexus was reinstalled');
+    notifyListeners();
+    return true;
+  }
+
+  /// Back in the app (maybe from Android's settings): keep a copy, or restore one.
+  Future<void> _onResume() async {
+    if (paired.isEmpty) {
+      await restoreAfterReinstall();
+    } else if (!kept) {
+      await _keep();
+      if (kept) notifyListeners();
+    }
+  }
+
   /// The whole phone storage when "All files access" is on; otherwise Nexus's own folder.
   Future<void> _refreshRoot() async {
     if (await allFilesShared()) {
@@ -2736,5 +2823,6 @@ class _Life with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     node._setResting(state != AppLifecycleState.resumed);
+    if (state == AppLifecycleState.resumed) unawaited(node._onResume());
   }
 }
