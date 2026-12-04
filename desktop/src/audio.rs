@@ -23,6 +23,9 @@ fn to_stereo<T: Copy>(data: &[T], ch: usize, conv: impl Fn(T) -> i16) -> Vec<i16
     out
 }
 
+/// How loud sound from other devices plays on this PC, 0–100 ("My volume").
+pub static LISTEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+
 fn f32_to_i16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0) as i16
 }
@@ -122,7 +125,8 @@ impl Player {
         }
         let out_frames = ((frames as u64 * self.out_rate as u64) / src_rate as u64).max(1) as usize;
         let step = src_rate as f64 / self.out_rate as f64;
-        let sample = |i: usize, c: usize| stereo[i.min(frames - 1) * 2 + c] as f32 / 32768.0;
+        let gain = LISTEN.load(std::sync::atomic::Ordering::Relaxed).min(100) as f32 / 100.0;
+        let sample = |i: usize, c: usize| stereo[i.min(frames - 1) * 2 + c] as f32 / 32768.0 * gain;
         let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         for j in 0..out_frames {
             let t = j as f64 * step;
@@ -151,5 +155,68 @@ mod tests {
     fn mono_and_surround_become_stereo() {
         assert_eq!(to_stereo(&[1i16, 2], 1, |s| s), vec![1, 1, 2, 2]);
         assert_eq!(to_stereo(&[1i16, 2, 3, 4, 5, 6], 3, |s| s), vec![1, 2, 4, 5]);
+    }
+}
+
+/// This PC's own Windows volume (what its volume keys change): 0–100 and muted.
+#[cfg(windows)]
+mod endpoint {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    fn with<R>(f: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<R>) -> Result<R, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let run = || -> windows::core::Result<R> {
+                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None)?;
+                f(&vol)
+            };
+            run().map_err(|e| format!("Could not reach this PC's volume: {e}"))
+        }
+    }
+
+    pub fn get() -> Result<(u8, bool), String> {
+        with(|v| unsafe {
+            let level = (v.GetMasterVolumeLevelScalar()? * 100.0).round().clamp(0.0, 100.0) as u8;
+            Ok((level, v.GetMute()?.as_bool()))
+        })
+    }
+
+    pub fn set(level: Option<u8>, mute: Option<bool>) -> Result<(), String> {
+        with(|v| unsafe {
+            if let Some(l) = level {
+                v.SetMasterVolumeLevelScalar(l.min(100) as f32 / 100.0, std::ptr::null())?;
+            }
+            if let Some(m) = mute {
+                v.SetMute(BOOL::from(m), std::ptr::null())?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// This PC's Windows volume (0–100) and whether it is muted.
+pub fn volume() -> Result<(u8, bool), String> {
+    #[cfg(windows)]
+    return endpoint::get();
+    #[cfg(not(windows))]
+    Err("Only on Windows".into())
+}
+
+/// Changes this PC's Windows volume and/or mute, then reads it back.
+pub fn set_volume(level: Option<u8>, mute: Option<bool>) -> Result<(u8, bool), String> {
+    #[cfg(windows)]
+    {
+        endpoint::set(level, mute)?;
+        endpoint::get()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (level, mute);
+        Err("Only on Windows".into())
     }
 }

@@ -589,6 +589,22 @@ fn screen_serve(mut c: Conn, me: &Arc<Identity>, shared: &SharedState, dir: &Pat
             let _ = c.send_val(&serde_json::json!({ "op": "ok" }));
             return;
         }
+        Some("volume") => {
+            // Read or change this PC's Windows volume (from a device watching its screen).
+            let level = start.get("level").and_then(|x| x.as_u64()).map(|l| l.min(100) as u8);
+            let mute = start.get("mute").and_then(|x| x.as_bool());
+            let r = if level.is_none() && mute.is_none() {
+                crate::audio::volume()
+            } else {
+                crate::audio::set_volume(level, mute)
+            };
+            let reply = match r {
+                Ok((level, mute)) => serde_json::json!({ "op": "volume", "level": level, "mute": mute }),
+                Err(e) => serde_json::json!({ "error": e }),
+            };
+            let _ = c.send_val(&reply);
+            return;
+        }
         Some("sleepignore") => {
             let s = |k: &str| start.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
             let on = start.get("on").and_then(|x| x.as_bool()).unwrap_or(true);

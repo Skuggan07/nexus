@@ -109,6 +109,9 @@ struct ScreenView {
     is_pc: bool,
     /// Set while this PC plays the other PC's sound; storing true stops it.
     sound_stop: Option<Arc<AtomicBool>>,
+    /// That PC's Windows volume (0–100, muted) once read; None while reading.
+    vol: Arc<Mutex<Option<Result<(u8, bool), String>>>>,
+    vol_asked: bool,
     inner: Arc<Mutex<ScreenInner>>,
     /// Stops the current picture stream (a new one starts when the quality changes).
     stream_stop: Arc<AtomicBool>,
@@ -282,6 +285,9 @@ enum Action {
     DlCancel(String, u64),
     /// Open this PC's Downloads folder.
     OpenDownloads,
+    /// Read (None, None) or change the Windows volume / mute of the PC shown in a
+    /// screen window: (window key, level, mute).
+    Volume(String, Option<u8>, Option<bool>),
     /// Open (true) or close "Sleep check".
     SleepOpen(bool),
     /// Check why a PC (this one or another) won't sleep.
@@ -817,6 +823,36 @@ impl NexusApp {
                     sv.fullscreen = false;
                 }
             }
+            Action::Volume(key, level, mute) => {
+                if let Some(sv) = self.screens.iter().find(|s| s.key == key) {
+                    let (vol, id) = (sv.vol.clone(), sv.peer_id.clone());
+                    let (me, shared) = (self.me.clone(), self.shared.clone());
+                    std::thread::spawn(move || {
+                        let mut req = serde_json::json!({ "op": "volume" });
+                        if let Some(l) = level {
+                            req["level"] = l.into();
+                        }
+                        if let Some(m) = mute {
+                            req["mute"] = m.into();
+                        }
+                        let r = match peer_addr(&shared, &id) {
+                            Some((peer, addr)) => net::ask(&me, &peer, addr, req).and_then(|v| {
+                                match (v["level"].as_u64(), v["mute"].as_bool()) {
+                                    (Some(l), Some(m)) => Ok((l.min(100) as u8, m)),
+                                    _ => Err("That device needs Nexus build 53 or newer".to_string()),
+                                }
+                            }),
+                            None => Err("That device is not reachable right now".into()),
+                        };
+                        if let Ok(mut g) = vol.lock() {
+                            *g = Some(r);
+                        }
+                        if let Some(c) = REPAINT.get() {
+                            c.request_repaint();
+                        }
+                    });
+                }
+            }
             Action::SetSound(key, on) => {
                 let Some(i) = self.screens.iter().position(|s| s.key == key) else { return };
                 if let Some(stop) = self.screens[i].sound_stop.take() {
@@ -1081,6 +1117,8 @@ impl NexusApp {
             open_rest,
             is_pc: self.peer_of(&id).is_some(),
             sound_stop: None,
+            vol: Arc::new(Mutex::new(None)),
+            vol_asked: false,
             inner: inner.clone(),
             stream_stop: stream_stop.clone(),
             tex: None,
@@ -3431,6 +3469,51 @@ fn screen_toolbar(
             if let Some(e) = err {
                 ui.label(RichText::new(e).size(12.0).color(BAD));
             }
+            ui.menu_button("🔉 Volume", |ui| {
+                if !sv.vol_asked {
+                    sv.vol_asked = true;
+                    actions.push(Action::Volume(sv.key.clone(), None, None));
+                }
+                ui.set_min_width(260.0);
+                ui.label(RichText::new("That PC's volume").strong());
+                let cur = sv.vol.lock().map(|g| g.clone()).unwrap_or(None);
+                match cur {
+                    None => {
+                        ui.label("Reading…");
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).size(12.0).color(BAD));
+                        if ui.small_button("Try again").clicked() {
+                            actions.push(Action::Volume(sv.key.clone(), None, None));
+                        }
+                    }
+                    Some(Ok((level, mute))) => {
+                        ui.horizontal(|ui| {
+                            let mut l = level as f32;
+                            let r = ui.add(egui::Slider::new(&mut l, 0.0..=100.0).integer().suffix(" %"));
+                            if r.changed() {
+                                // Show the new level right away; send it when the drag ends.
+                                if let Ok(mut g) = sv.vol.lock() {
+                                    *g = Some(Ok((l as u8, mute)));
+                                }
+                            }
+                            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                actions.push(Action::Volume(sv.key.clone(), Some(l as u8), None));
+                            }
+                            if ui.button(if mute { "🔇 Unmute" } else { "🔇 Mute" }).clicked() {
+                                actions.push(Action::Volume(sv.key.clone(), None, Some(!mute)));
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("My volume").strong());
+                ui.label(RichText::new("How loud you hear that PC's sound here").size(12.0).color(OFF));
+                let mut my = crate::audio::LISTEN.load(Ordering::Relaxed) as f32;
+                if ui.add(egui::Slider::new(&mut my, 0.0..=100.0).integer().suffix(" %")).changed() {
+                    crate::audio::LISTEN.store(my as u8, Ordering::Relaxed);
+                }
+            });
         }
     });
     if sv.control_on {
