@@ -1713,6 +1713,84 @@ enum ViewQuality {
 }
 
 class _ScreenViewPageState extends State<ScreenViewPage> {
+  /// Two sliders: that PC's own Windows volume (with mute) and how loud its sound
+  /// plays on this phone.
+  Future<void> _volumeSheet() async {
+    final node = widget.node, p = widget.peer;
+    (int, bool)? pc;
+    String? err;
+    double? dragging;
+    var asked = false;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: box,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, set) {
+        Future<void> send({int? level, bool? mute}) async {
+          try {
+            final r = await node.pcVolume(p, level: level, mute: mute);
+            pc = r;
+            err = null;
+          } catch (e) {
+            err = e is NexusError ? e.message : '$e';
+          }
+          if (ctx.mounted) set(() => dragging = null);
+        }
+
+        if (!asked) {
+          asked = true;
+          send();
+        }
+        final cur = pc;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text("${p.name}'s volume", style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+            if (err != null) Text(err!, style: const TextStyle(color: bad, fontSize: 13)),
+            if (cur == null && err == null) const Padding(padding: EdgeInsets.all(8), child: Text('Reading…')),
+            if (cur != null)
+              Row(children: [
+                IconButton(
+                  tooltip: cur.$2 ? 'Unmute' : 'Mute',
+                  icon: Icon(cur.$2 ? Icons.volume_off : Icons.volume_up, color: cur.$2 ? bad : online),
+                  onPressed: () => send(mute: !cur.$2),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: dragging ?? cur.$1.toDouble(),
+                    min: 0,
+                    max: 100,
+                    divisions: 100,
+                    activeColor: accent,
+                    label: '${(dragging ?? cur.$1.toDouble()).round()} %',
+                    onChanged: (v) => set(() => dragging = v),
+                    onChangeEnd: (v) => send(level: v.round()),
+                  ),
+                ),
+                SizedBox(width: 44, child: Text('${(dragging ?? cur.$1.toDouble()).round()} %')),
+              ]),
+            const SizedBox(height: 12),
+            const Text('My volume', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+            const Text('How loud you hear that PC on this phone', style: TextStyle(fontSize: 12, color: off)),
+            Row(children: [
+              const Icon(Icons.headphones, color: white),
+              Expanded(
+                child: Slider(
+                  value: node.listenVolume * 100,
+                  min: 0,
+                  max: 100,
+                  divisions: 100,
+                  activeColor: accent,
+                  onChanged: (v) => set(() => node.listenVolume = v / 100),
+                ),
+              ),
+              SizedBox(width: 44, child: Text('${(node.listenVolume * 100).round()} %')),
+            ]),
+          ]),
+        );
+      }),
+    );
+  }
+
   StreamSubscription<ScreenFrame>? _sub;
   late int _monitor = widget.monitor;
   int _mons = 1;
@@ -2013,6 +2091,12 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             tooltip: _sound ? 'Sound on — tap to mute' : 'Hear this device',
             icon: Icon(_sound ? Icons.volume_up : Icons.volume_off, color: _sound ? online : white),
             onPressed: () => _setSound(!_sound),
+          ),
+        if (widget.peer.controllable)
+          IconButton(
+            tooltip: 'Volume',
+            icon: const Icon(Icons.tune, color: white),
+            onPressed: _volumeSheet,
           ),
         if (_mons > 1)
           PopupMenuButton<int>(

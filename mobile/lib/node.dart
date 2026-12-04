@@ -1699,7 +1699,32 @@ class NexusNode extends ChangeNotifier {
 
   /// Plays PC sound on this phone's speaker (see [soundStream]).
   Future<void> soundPlay(int rate) async => _native('audioStart', {'rate': rate});
-  void soundWrite(Uint8List pcm) => _native('audioWrite', pcm);
+
+  /// How loud PC sound plays on this phone, 0–1 ("My volume").
+  double listenVolume = 1.0;
+
+  void soundWrite(Uint8List pcm) {
+    final g = listenVolume.clamp(0.0, 1.0);
+    if (g < 0.999) {
+      final s = Int16List.view(pcm.buffer, pcm.offsetInBytes, pcm.lengthInBytes ~/ 2);
+      for (var i = 0; i < s.length; i++) {
+        s[i] = (s[i] * g).round();
+      }
+    }
+    _native('audioWrite', pcm);
+  }
+
+  /// Reads or changes a PC's own Windows volume: (level 0–100, muted).
+  Future<(int, bool)> pcVolume(PairedPeer p, {int? level, bool? mute}) async {
+    final r = await ask(p, {
+      'op': 'volume',
+      if (level != null) 'level': level.clamp(0, 100),
+      if (mute != null) 'mute': mute,
+    });
+    final l = r['level'], m = r['mute'];
+    if (l is! num || m is! bool) throw NexusError('That PC needs Nexus build 53 or newer');
+    return (l.toInt(), m);
+  }
   Future<void> soundStop() async => _native('audioStop');
 
   /// Opens a remote-control link to a paired device: mouse and keyboard events
@@ -2280,7 +2305,7 @@ class NexusNode extends ChangeNotifier {
     } else if (first['op'] == 'wu') {
       c.send({'error': 'Phones have no Windows Update'});
       c.close();
-    } else if (first['op'] == 'download' || first['op'] == 'downloads' || first['op'] == 'dlcancel' || first['op'] == 'sleepwhy') {
+    } else if (first['op'] == 'download' || first['op'] == 'downloads' || first['op'] == 'dlcancel' || first['op'] == 'sleepwhy' || first['op'] == 'volume') {
       c.send({'error': 'Only PCs can do that'});
       c.close();
     } else if (first['op'] == 'auto') {
