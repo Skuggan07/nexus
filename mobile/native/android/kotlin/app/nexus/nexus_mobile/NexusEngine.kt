@@ -74,6 +74,19 @@ object NexusEngine {
                     }
                     result.success(Build.VERSION.SDK_INT >= 30)
                 }
+                // A small JPEG preview of a photo (for the Photos grid on a PC).
+                "thumb" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val size = call.argument<Int>("size") ?: 240
+                    Thread {
+                        val bytes = try {
+                            thumb(path, size)
+                        } catch (e: Throwable) {
+                            null
+                        }
+                        android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(bytes) }
+                    }.start()
+                }
                 "openAutostart" -> {
                     openAutostart(app)
                     result.success(true)
@@ -84,6 +97,25 @@ object NexusEngine {
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         cache.put("nexus", engine)
         return engine
+    }
+
+    /** A JPEG preview of the picture at [path], about [size] pixels on its short side. */
+    private fun thumb(path: String, size: Int): ByteArray? {
+        val f = java.io.File(path)
+        if (!f.isFile) return null
+        val bmp: android.graphics.Bitmap = if (Build.VERSION.SDK_INT >= 29) {
+            android.media.ThumbnailUtils.createImageThumbnail(f, android.util.Size(size, size), null)
+        } else {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(path, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= size && bounds.outHeight / (sample * 2) >= size) sample *= 2
+            android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+                ?: return null
+        }
+        val out = java.io.ByteArrayOutputStream()
+        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 75, out)
+        return out.toByteArray()
     }
 
     /**
