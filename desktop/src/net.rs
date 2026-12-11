@@ -494,7 +494,7 @@ fn fs_serve(mut c: Conn, me: &Identity, shared: &SharedState, id: String, nonce_
         let result = match op {
             "list" => fs_do_list(&mut c, &root, &v),
             "get" => fs_do_get(&mut c, &root, &v),
-            "put" => fs_do_put(&mut c, &root, &v),
+            "put" => fs_do_put(&mut c, &root, &v, &who),
             "find" => {
                 let q = v.get("q").and_then(|x| x.as_str()).unwrap_or("");
                 let (found, partial) = find_under(&root, q);
@@ -1499,14 +1499,21 @@ fn fs_do_get(c: &mut Conn, root: &Path, v: &serde_json::Value) -> Result<(), Str
     c.send_val(&serde_json::json!({ "eof": true }))
 }
 
-fn fs_do_put(c: &mut Conn, root: &Path, v: &serde_json::Value) -> Result<(), String> {
-    // Uploads always land in a "Nexus Inbox" folder under the shared root, by base name only.
+fn fs_do_put(c: &mut Conn, root: &Path, v: &serde_json::Value, who: &str) -> Result<(), String> {
+    // Uploads land in a "Nexus Inbox" folder under the shared root, by base name only;
+    // photos sent with `to:"photos"` go to Pictures\Nexus\<sender> and never replace a file.
     let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
     let base = std::path::Path::new(name).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty());
     let base = base.ok_or("Bad file name")?;
-    let inbox = root.join("Nexus Inbox");
-    std::fs::create_dir_all(&inbox).map_err(|e| format!("Cannot create the inbox: {e}"))?;
-    let dest = inbox.join(base);
+    let dest = if v.get("to").and_then(|x| x.as_str()) == Some("photos") {
+        let dir = photos_dir(who);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        crate::downloads::free_path(&dir, base)
+    } else {
+        let inbox = root.join("Nexus Inbox");
+        std::fs::create_dir_all(&inbox).map_err(|e| format!("Cannot create the inbox: {e}"))?;
+        inbox.join(base)
+    };
     let mut f = std::fs::File::create(&dest).map_err(|e| format!("Cannot save the file: {e}"))?;
     c.send_val(&serde_json::json!({ "ok": true }))?;
     loop {
@@ -1987,6 +1994,71 @@ fn fs_open(me: &Identity, peer: &PairedPeer, addr: SocketAddr) -> Result<Conn, S
 /// Reads an error reply, if the value is one.
 fn fs_err(v: &serde_json::Value) -> Option<String> {
     v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+/// Where photos from a device are kept on this PC: Pictures\Nexus\<device name>.
+pub fn photos_dir(device: &str) -> PathBuf {
+    let safe: String = device
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    let pictures = directories::UserDirs::new()
+        .and_then(|u| u.picture_dir().map(|d| d.to_path_buf()))
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    pictures.join("Nexus").join(if safe.is_empty() { "Phone".to_string() } else { safe })
+}
+
+/// One photo on a phone (newest first in lists).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Photo {
+    /// Path to ask the phone for (relative to what it shares).
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    /// When it was taken or saved (seconds since 1970).
+    #[serde(default)]
+    pub t: u64,
+}
+
+/// The photos on a phone, newest first.
+pub fn fs_photos(me: &Identity, peer: &PairedPeer, addr: SocketAddr) -> Result<Vec<Photo>, String> {
+    let mut c = fs_open(me, peer, addr)?;
+    c.send_val(&serde_json::json!({ "op": "photos", "limit": 3000 }))?;
+    let v = c.recv_val()?;
+    if let Some(e) = fs_err(&v) {
+        return Err(if e == "Unknown request" { "That phone needs Nexus build 54 or newer".into() } else { e });
+    }
+    let items = v.get("items").cloned().ok_or_else(unexpected)?;
+    let items: Vec<Photo> = serde_json::from_value(items).map_err(|_| unexpected())?;
+    let _ = c.send_val(&serde_json::json!({ "op": "bye" }));
+    Ok(items)
+}
+
+/// Small previews of photos on a phone, over one connection; `on` gets each (path, JPEG).
+/// Stops early when `on` returns false.
+pub fn fs_thumbs(
+    me: &Identity,
+    peer: &PairedPeer,
+    addr: SocketAddr,
+    paths: &[String],
+    mut on: impl FnMut(&str, Vec<u8>) -> bool,
+) -> Result<(), String> {
+    let mut c = fs_open(me, peer, addr)?;
+    for p in paths {
+        c.send_val(&serde_json::json!({ "op": "thumb", "path": p, "size": 240 }))?;
+        let v = c.recv_val()?;
+        let bytes = v.get("data").and_then(|x| x.as_str()).and_then(|d| hex::decode(d).ok()).unwrap_or_default();
+        if !on(p, bytes) {
+            break;
+        }
+    }
+    let _ = c.send_val(&serde_json::json!({ "op": "bye" }));
+    Ok(())
 }
 
 /// Lists a folder on a paired device.

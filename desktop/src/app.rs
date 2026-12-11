@@ -211,6 +211,8 @@ pub struct NexusApp {
     dl: Option<DlWindow>,
     /// The "Sleep check" window's results by device id (None = checking), while it's open.
     sleep: Option<SleepResults>,
+    /// The "Phone photos" window, while it's open.
+    photos: Option<PhotosWin>,
     browser: Option<Browser>,
     screens: Vec<ScreenView>,
     fullscreen_on: bool,
@@ -288,6 +290,16 @@ enum Action {
     /// Read (None, None) or change the Windows volume / mute of the PC shown in a
     /// screen window: (window key, level, mute).
     Volume(String, Option<u8>, Option<bool>),
+    /// Open (true) or close "Phone photos".
+    PhotosOpen(bool),
+    /// Show the photos of this phone (device id) in "Phone photos".
+    PhotosPick(String),
+    /// Load previews for more photos in "Phone photos".
+    PhotosMore,
+    /// Save the ticked photos to this PC.
+    PhotosSave,
+    /// Open the folder the phone's photos are saved in.
+    PhotosOpenFolder,
     /// Open (true) or close "Sleep check".
     SleepOpen(bool),
     /// Check why a PC (this one or another) won't sleep.
@@ -341,6 +353,7 @@ impl NexusApp {
             find: None,
             dl: None,
             sleep: None,
+            photos: None,
             browser: None,
             screens: Vec::new(),
             fullscreen_on: false,
@@ -653,6 +666,160 @@ impl NexusApp {
                 }
             }
             Action::SleepOpen(false) => self.sleep = None,
+            Action::PhotosOpen(true) => {
+                if self.photos.is_none() {
+                    self.photos = Some(PhotosWin::default());
+                    let phones: Vec<String> = crate::clipboard::online_targets(&self.shared)
+                        .into_iter()
+                        .filter(|(p, _)| matches!(p.os.as_str(), "Android" | "iOS"))
+                        .map(|(p, _)| p.id)
+                        .collect();
+                    if phones.len() == 1 {
+                        self.apply(Action::PhotosPick(phones[0].clone()));
+                    }
+                }
+            }
+            Action::PhotosOpen(false) => {
+                if let Some(w) = self.photos.take() {
+                    w.alive.store(false, Ordering::Relaxed);
+                }
+            }
+            Action::PhotosPick(id) => {
+                if let Some(old) = self.photos.take() {
+                    old.alive.store(false, Ordering::Relaxed);
+                }
+                let w = PhotosWin { phone: id.clone(), ..Default::default() };
+                let (me, shared) = (self.me.clone(), self.shared.clone());
+                let (list, alive) = (w.list.clone(), w.alive.clone());
+                std::thread::spawn(move || {
+                    let r = match peer_addr(&shared, &id) {
+                        Some((peer, addr)) => net::fs_photos(&me, &peer, addr),
+                        None => Err("That phone is not reachable right now".into()),
+                    };
+                    if alive.load(Ordering::Relaxed) {
+                        if let Ok(mut g) = list.lock() {
+                            *g = Some(r);
+                        }
+                        if let Some(c) = REPAINT.get() {
+                            c.request_repaint();
+                        }
+                    }
+                });
+                self.photos = Some(w);
+                self.apply(Action::PhotosMore);
+            }
+            Action::PhotosMore => {
+                if let Some(w) = self.photos.as_mut() {
+                    w.shown += 60;
+                    let (me, shared, id) = (self.me.clone(), self.shared.clone(), w.phone.clone());
+                    let (list, thumbs, alive, upto) = (w.list.clone(), w.thumbs.clone(), w.alive.clone(), w.shown);
+                    std::thread::spawn(move || {
+                        // Wait for the list, then fetch the previews that aren't here yet.
+                        let paths = loop {
+                            if !alive.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match list.lock().map(|g| g.clone()).unwrap_or(None) {
+                                Some(Ok(items)) => {
+                                    let have = thumbs.lock().map(|t| t.keys().cloned().collect::<std::collections::HashSet<_>>()).unwrap_or_default();
+                                    break items
+                                        .iter()
+                                        .take(upto)
+                                        .map(|p| p.path.clone())
+                                        .filter(|p| !have.contains(p))
+                                        .collect::<Vec<_>>();
+                                }
+                                Some(Err(_)) => return,
+                                None => std::thread::sleep(Duration::from_millis(150)),
+                            }
+                        };
+                        let Some((peer, addr)) = peer_addr(&shared, &id) else { return };
+                        let _ = net::fs_thumbs(&me, &peer, addr, &paths, |p, jpeg| {
+                            if let Ok(mut t) = thumbs.lock() {
+                                t.insert(p.to_string(), jpeg);
+                            }
+                            if let Some(c) = REPAINT.get() {
+                                c.request_repaint();
+                            }
+                            alive.load(Ordering::Relaxed)
+                        });
+                    });
+                }
+            }
+            Action::PhotosSave => {
+                if let Some(w) = self.photos.as_mut() {
+                    let items: Vec<net::Photo> = match w.list.lock().map(|g| g.clone()).unwrap_or(None) {
+                        Some(Ok(items)) => items.into_iter().filter(|p| w.picked.contains(&p.path)).collect(),
+                        _ => Vec::new(),
+                    };
+                    if items.is_empty() {
+                        return;
+                    }
+                    let (me, shared, id) = (self.me.clone(), self.shared.clone(), w.phone.clone());
+                    let progress = w.progress.clone();
+                    std::thread::spawn(move || {
+                        let set = |s: String| {
+                            if let Ok(mut g) = progress.lock() {
+                                *g = s;
+                            }
+                            if let Some(c) = REPAINT.get() {
+                                c.request_repaint();
+                            }
+                        };
+                        let Some((peer, addr)) = peer_addr(&shared, &id) else {
+                            set("That phone is not reachable right now".into());
+                            return;
+                        };
+                        let dir = net::photos_dir(&peer.label());
+                        if let Err(e) = std::fs::create_dir_all(&dir) {
+                            set(format!("Cannot create {}: {e}", dir.display()));
+                            return;
+                        }
+                        let (mut saved, mut skipped, mut failed) = (0, 0, 0);
+                        for (i, p) in items.iter().enumerate() {
+                            set(format!("Saving {} of {}…", i + 1, items.len()));
+                            let same = dir.join(&p.name);
+                            if std::fs::metadata(&same).map(|m| m.len() == p.size && p.size > 0).unwrap_or(false) {
+                                skipped += 1;
+                                continue;
+                            }
+                            let dest = crate::downloads::free_path(&dir, &p.name);
+                            let part = PathBuf::from(format!("{}.part", dest.display()));
+                            match net::fs_get(&me, &peer, addr, &p.path, &part).and_then(|()| {
+                                std::fs::rename(&part, &dest).map_err(|e| e.to_string())
+                            }) {
+                                Ok(()) => saved += 1,
+                                Err(_) => {
+                                    let _ = std::fs::remove_file(&part);
+                                    failed += 1;
+                                }
+                            }
+                        }
+                        let mut msg = format!("Saved {saved} photo{} to {}", if saved == 1 { "" } else { "s" }, dir.display());
+                        if skipped > 0 {
+                            msg += &format!(" · {skipped} were already there");
+                        }
+                        if failed > 0 {
+                            msg += &format!(" · {failed} failed");
+                        }
+                        lock(&shared).log(msg.clone());
+                        set(msg);
+                    });
+                }
+            }
+            Action::PhotosOpenFolder => {
+                if let Some(w) = &self.photos {
+                    let name = lock(&self.shared)
+                        .paired
+                        .iter()
+                        .find(|p| p.id == w.phone)
+                        .map(|p| p.label())
+                        .unwrap_or_default();
+                    let dir = net::photos_dir(&name);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
             Action::SleepIgnore(id, kind, who, on) => {
                 if let Some(res) = self.sleep.clone() {
                     let (me, shared) = (self.me.clone(), self.shared.clone());
@@ -1568,6 +1735,9 @@ impl eframe::App for NexusApp {
         if self.sleep.is_some() {
             self.sleep_window(ctx, &rows, &mut actions);
         }
+        if self.photos.is_some() {
+            self.photos_window(ctx, &rows, &mut actions);
+        }
         if self.dl.is_some() {
             self.dl_window(ctx, &rows, &mut actions);
         }
@@ -1690,6 +1860,9 @@ impl NexusApp {
                         }
                         if ui.add(secondary("Why won't it sleep?")).clicked() {
                             actions.push(Action::SleepOpen(true));
+                        }
+                        if ui.add(secondary("Phone photos")).clicked() {
+                            actions.push(Action::PhotosOpen(true));
                         }
                         if online > 0 && ui.add(secondary("Watch all screens")).clicked() {
                             actions.push(Action::ViewAllScreens);
@@ -1818,6 +1991,10 @@ impl NexusApp {
                 ui.add_space(6.0);
                 if ui.add(secondary("Why won't it sleep?").min_size(Vec2::new(ui.available_width(), 32.0))).clicked() {
                     actions.push(Action::SleepOpen(true));
+                }
+                ui.add_space(6.0);
+                if ui.add(secondary("📷 Phone photos").min_size(Vec2::new(ui.available_width(), 32.0))).clicked() {
+                    actions.push(Action::PhotosOpen(true));
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new("Coming next: Floating screen · Better wake").size(12.0));
@@ -2240,6 +2417,152 @@ impl NexusApp {
             });
         if !open {
             actions.push(Action::ShowDetails(None));
+        }
+    }
+
+    /// "Phone photos": a phone's photos as a grid; tick some and save them here.
+    fn photos_window(&mut self, ctx: &egui::Context, rows: &[Row], actions: &mut Vec<Action>) {
+        let phones: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| is_online(&r.status) && matches!(r.peer.os.as_str(), "Android" | "iOS"))
+            .map(|r| (r.peer.id.clone(), r.peer.name.clone()))
+            .collect();
+        let Some(w) = self.photos.as_mut() else { return };
+        // Turn newly arrived previews into textures (small JPEGs, quick to unpack).
+        let fresh: Vec<(String, Vec<u8>)> = w
+            .thumbs
+            .lock()
+            .map(|t| t.iter().filter(|(k, _)| !w.tex.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        for (k, jpeg) in fresh {
+            let tex = image::load_from_memory(&jpeg).ok().map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ctx.load_texture(format!("photo-{k}"), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+            });
+            w.tex.insert(k, tex);
+        }
+        let list = w.list.lock().map(|g| g.clone()).unwrap_or(None);
+        let progress = w.progress.lock().map(|g| g.clone()).unwrap_or_default();
+        let now = crate::store::now_unix();
+        let mut open = true;
+        egui::Window::new(RichText::new("📷 Phone photos").size(18.0).strong())
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(860.0, 620.0))
+            .open(&mut open)
+            .frame(box_frame().inner_margin(Margin::same(18.0)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Phone:");
+                    if phones.is_empty() {
+                        ui.label(RichText::new("No phone is online right now").color(OFF));
+                    }
+                    for (id, name) in &phones {
+                        if ui.selectable_label(w.phone == *id, name.as_str()).clicked() && w.phone != *id {
+                            actions.push(Action::PhotosPick(id.clone()));
+                        }
+                    }
+                });
+                if w.phone.is_empty() {
+                    ui.label("Pick the phone whose photos you want.");
+                    return;
+                }
+                let items = match &list {
+                    None => {
+                        ui.label("Loading the phone's photos…");
+                        return;
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(BAD));
+                        if e.contains("All files") {
+                            ui.label("On the phone: Nexus → turn on “All files access”, then try again.");
+                        }
+                        if ui.add(secondary("Try again")).clicked() {
+                            actions.push(Action::PhotosPick(w.phone.clone()));
+                        }
+                        return;
+                    }
+                    Some(Ok(items)) => items,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{} photos · {} ticked", items.len(), w.picked.len())).strong());
+                    let mut pick_since = |secs: u64| {
+                        for p in items.iter().filter(|p| now.saturating_sub(p.t) <= secs) {
+                            w.picked.insert(p.path.clone());
+                        }
+                    };
+                    if ui.add(secondary("Tick today")).clicked() {
+                        pick_since(86_400);
+                    }
+                    if ui.add(secondary("Tick last 7 days")).clicked() {
+                        pick_since(7 * 86_400);
+                    }
+                    if ui.add(secondary("Clear")).clicked() {
+                        w.picked.clear();
+                    }
+                    let n = w.picked.len();
+                    let label = if n == 0 { "Save to PC".to_string() } else { format!("Save {n} to PC") };
+                    if ui.add_enabled(n > 0, primary(&label)).clicked() {
+                        actions.push(Action::PhotosSave);
+                    }
+                    if ui.add(secondary("Open folder")).clicked() {
+                        actions.push(Action::PhotosOpenFolder);
+                    }
+                });
+                if !progress.is_empty() {
+                    ui.label(RichText::new(&progress).size(12.5).color(ONLINE));
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                        for p in items.iter().take(w.shown) {
+                            let picked = w.picked.contains(&p.path);
+                            let size = Vec2::splat(132.0);
+                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 6.0, Color32::from_gray(28));
+                            match w.tex.get(&p.path) {
+                                Some(Some(t)) => {
+                                    // Fill the square, cropping the longer side.
+                                    let ts = t.size_vec2();
+                                    let (u, v) = if ts.x > ts.y { ((1.0 - ts.y / ts.x) / 2.0, 0.0) } else { (0.0, (1.0 - ts.x / ts.y) / 2.0) };
+                                    let uv = egui::Rect::from_min_max(egui::pos2(u, v), egui::pos2(1.0 - u, 1.0 - v));
+                                    painter.image(t.id(), rect.shrink(2.0), uv, Color32::WHITE);
+                                }
+                                Some(None) => {
+                                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, &p.name, egui::FontId::proportional(11.0), OFF);
+                                }
+                                None => {
+                                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), OFF);
+                                }
+                            }
+                            if picked {
+                                painter.rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(3.0, ACCENT));
+                                painter.circle_filled(rect.right_top() + Vec2::new(-14.0, 14.0), 10.0, ACCENT);
+                                painter.text(rect.right_top() + Vec2::new(-14.0, 14.0), egui::Align2::CENTER_CENTER, "✔", egui::FontId::proportional(12.0), Color32::WHITE);
+                            }
+                            if resp.clicked() {
+                                if picked {
+                                    w.picked.remove(&p.path);
+                                } else {
+                                    w.picked.insert(p.path.clone());
+                                }
+                            }
+                            resp.on_hover_text(format!("{} · {}", p.name, human_size(p.size)));
+                        }
+                    });
+                    if items.len() > w.shown {
+                        ui.add_space(8.0);
+                        if ui.add(secondary("Show more")).clicked() {
+                            actions.push(Action::PhotosMore);
+                        }
+                    }
+                });
+            });
+        if !open {
+            actions.push(Action::PhotosOpen(false));
         }
     }
 
@@ -4033,6 +4356,36 @@ fn activity_lines(r: &Row) -> Vec<String> {
         out.push("Not seen online yet".into());
     }
     out
+}
+
+/// The "Phone photos" window's state.
+struct PhotosWin {
+    /// The phone shown (device id; empty until one is picked).
+    phone: String,
+    list: Arc<Mutex<Option<Result<Vec<net::Photo>, String>>>>,
+    /// Previews by photo path (JPEG), and their textures once unpacked (None = no preview).
+    thumbs: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    tex: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Ticked photos (paths), how many are shown, and the last save's progress.
+    picked: std::collections::HashSet<String>,
+    shown: usize,
+    progress: Arc<Mutex<String>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Default for PhotosWin {
+    fn default() -> Self {
+        PhotosWin {
+            phone: String::new(),
+            list: Arc::default(),
+            thumbs: Arc::default(),
+            tex: Default::default(),
+            picked: std::collections::HashSet::new(),
+            shown: 0,
+            progress: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 /// "Why won't it sleep?" results by device id (None = still checking).

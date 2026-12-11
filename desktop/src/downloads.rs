@@ -119,7 +119,7 @@ fn file_name(url: &str, disposition: Option<&str>) -> String {
 }
 
 /// "name.zip", or "name (2).zip" when that already exists.
-fn free_path(dir: &std::path::Path, name: &str) -> PathBuf {
+pub fn free_path(dir: &std::path::Path, name: &str) -> PathBuf {
     let p = dir.join(name);
     if !p.exists() && !dir.join(format!("{name}.part")).exists() {
         return p;
