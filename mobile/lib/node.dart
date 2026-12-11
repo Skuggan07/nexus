@@ -105,6 +105,17 @@ class PairedPeer {
   bool get controllable => os != 'Android' && os != 'iOS';
 }
 
+/// One photo on this phone.
+class PhotoItem {
+  const PhotoItem(this.path, this.name, this.size, this.t);
+  final String path;
+  final String name;
+  final int size;
+
+  /// When it was taken or saved (seconds since 1970).
+  final int t;
+}
+
 class Seen {
   Seen(this.id, this.name, this.os, this.publicKey, this.addr, this.tcpPort, this.lastSeen);
   final String id, name, os, publicKey;
@@ -1806,12 +1817,12 @@ class NexusNode extends ChangeNotifier {
   }
 
   /// Uploads a local file to a paired device's "Nexus Inbox" folder.
-  Future<String> fsPut(PairedPeer p, String localPath) async {
+  Future<String> fsPut(PairedPeer p, String localPath, {bool photo = false}) async {
     final c = await _fsOpen(p);
     try {
       final f = File(localPath);
       final name = localPath.split('/').last.split('\\').last;
-      c.send({'op': 'put', 'name': name});
+      c.send({'op': 'put', 'name': name, if (photo) 'to': 'photos'});
       final ack = await c.recv();
       if (ack['error'] != null) throw NexusError('${ack['error']}');
       final raf = await f.open();
@@ -2039,6 +2050,60 @@ class NexusNode extends ChangeNotifier {
 
   /// Opens Android's "All files access" switch for Nexus.
   Future<void> askAllFiles() async => _bg('askAllFiles');
+
+  /* ---------------------------------------------------------------- photos */
+
+  static const _photoExt = {'jpg', 'jpeg', 'png', 'heic', 'heif', 'webp', 'gif'};
+  List<PhotoItem>? _photoCache;
+  DateTime? _photoCacheAt;
+
+  /// The photos on this phone (camera, screenshots, saved pictures), newest first.
+  /// Needs "All files access".
+  Future<List<PhotoItem>> photos({bool fresh = false}) async {
+    if (!fresh && _photoCache != null && DateTime.now().difference(_photoCacheAt!) < const Duration(seconds: 30)) {
+      return _photoCache!;
+    }
+    if (!await allFilesShared()) {
+      throw NexusError('Turn on “All files access” for Nexus on the phone to share its photos');
+    }
+    const base = '/storage/emulated/0';
+    final out = <PhotoItem>[];
+    Future<void> walk(Directory d, int depth) async {
+      if (depth > 5 || out.length > 20000) return;
+      try {
+        await for (final e in d.list(followLinks: false)) {
+          final name = e.path.split('/').last;
+          if (name.startsWith('.')) continue;
+          if (e is Directory) {
+            if (name == 'Android' || name == 'thumbnails') continue;
+            await walk(e, depth + 1);
+          } else if (e is File) {
+            final dot = name.lastIndexOf('.');
+            if (dot < 0 || !_photoExt.contains(name.substring(dot + 1).toLowerCase())) continue;
+            try {
+              final st = await e.stat();
+              out.add(PhotoItem(e.path, name, st.size, st.modified.millisecondsSinceEpoch ~/ 1000));
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    for (final dir in ['DCIM', 'Pictures', 'Download', 'Movies/Screenshots']) {
+      final d = Directory('$base/$dir');
+      if (await d.exists()) await walk(d, 0);
+    }
+    out.sort((a, b) => b.t.compareTo(a.t));
+    _photoCache = out;
+    _photoCacheAt = DateTime.now();
+    return out;
+  }
+
+  /// A small JPEG preview of a photo on this phone (null if it can't be made).
+  Future<Uint8List?> thumb(String path, {int size = 240}) async {
+    final r = await _bg('thumb', {'path': path, 'size': size});
+    return r is Uint8List ? r : null;
+  }
 
   /* ------------------------------------- keep paired devices across reinstalls */
 
@@ -2504,6 +2569,25 @@ class NexusNode extends ChangeNotifier {
           await _fsPut(c, '${v['name'] ?? ''}');
         } else if (op == 'find') {
           await _fsFind(c, '${v['q'] ?? ''}');
+        } else if (op == 'photos') {
+          final list = await photos();
+          final root = _fsRoot?.path ?? '';
+          final limit = ((v['limit'] as num?)?.toInt() ?? 3000).clamp(1, 10000);
+          c.send({
+            'items': [
+              for (final p in list.take(limit))
+                {
+                  'path': p.path.startsWith('$root/') ? p.path.substring(root.length + 1) : p.path,
+                  'name': p.name,
+                  'size': p.size,
+                  't': p.t,
+                },
+            ],
+          });
+        } else if (op == 'thumb') {
+          final path = _fsResolve('${v['path'] ?? ''}');
+          final data = path == null ? null : await thumb(path, size: ((v['size'] as num?)?.toInt() ?? 240).clamp(64, 512));
+          c.send(data == null ? {'error': 'No preview'} : {'data': toHex(data)});
         } else if (op == 'bye') {
           return;
         } else {

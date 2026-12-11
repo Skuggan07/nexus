@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -89,6 +90,14 @@ class _HomePageState extends State<HomePage> {
         child: _SecondaryButton(
           label: 'Download on a PC',
           onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => DownloadPage(node: node))),
+        ),
+      );
+
+  Widget _photosButton(BuildContext context) => SizedBox(
+        width: double.infinity,
+        child: _SecondaryButton(
+          label: '📷 Send photos to a PC',
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => PhotosPage(node: node))),
         ),
       );
 
@@ -632,6 +641,8 @@ class _HomePageState extends State<HomePage> {
       const SizedBox(height: 10),
       _downloadButton(context),
       const SizedBox(height: 10),
+      _photosButton(context),
+      const SizedBox(height: 10),
       _sleepButton(context),
       const SizedBox(height: 10),
       _updateCenterButton(context),
@@ -708,6 +719,8 @@ class _HomePageState extends State<HomePage> {
       _findButton(context),
       const SizedBox(height: 12),
       _downloadButton(context),
+      const SizedBox(height: 12),
+      _photosButton(context),
       const SizedBox(height: 12),
       _sleepButton(context),
       const SizedBox(height: 12),
@@ -4655,6 +4668,182 @@ class _SleepPageState extends State<SleepPage> {
               },
             ]),
           ),
+      ]),
+    );
+  }
+}
+
+/* ------------------------------------------------------------------ photos */
+
+/// This phone's photos as a grid: tick some (or "today") and send them to a PC,
+/// where they land in Pictures\Nexus\<this phone>.
+class PhotosPage extends StatefulWidget {
+  const PhotosPage({super.key, required this.node});
+  final NexusNode node;
+
+  @override
+  State<PhotosPage> createState() => _PhotosPageState();
+}
+
+class _PhotosPageState extends State<PhotosPage> {
+  NexusNode get node => widget.node;
+  List<PhotoItem>? _items;
+  String? _error;
+  final _picked = <String>{};
+  String? _target;
+  String? _note;
+  bool _sending = false;
+
+  List<PairedPeer> get _pcs => node.mainFirst(node.paired.where((p) {
+        final k = node.statusOf(p).kind;
+        return p.controllable && (k == StatusKind.verified || k == StatusKind.checking);
+      }));
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _error = null);
+    try {
+      final items = await node.photos(fresh: true);
+      if (mounted) setState(() => _items = items);
+    } catch (e) {
+      if (mounted) setState(() => _error = e is NexusError ? e.message : '$e');
+    }
+  }
+
+  void _tickSince(Duration d) {
+    final from = DateTime.now().subtract(d).millisecondsSinceEpoch ~/ 1000;
+    setState(() {
+      for (final p in _items ?? const <PhotoItem>[]) {
+        if (p.t >= from) _picked.add(p.path);
+      }
+    });
+  }
+
+  Future<void> _send() async {
+    final pc = _pcs.where((p) => p.id == _target).toList();
+    if (pc.isEmpty) {
+      setState(() => _note = 'Pick a PC first');
+      return;
+    }
+    final target = pc.first;
+    final paths = (_items ?? const <PhotoItem>[]).where((p) => _picked.contains(p.path)).map((p) => p.path).toList();
+    setState(() => _sending = true);
+    var ok = 0, failed = 0;
+    for (var i = 0; i < paths.length; i++) {
+      if (!mounted) return;
+      setState(() => _note = 'Sending ${i + 1} of ${paths.length} to ${target.name}…');
+      try {
+        await node.fsPut(target, paths[i], photo: true);
+        ok++;
+      } catch (_) {
+        failed++;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _note = 'Sent $ok photo${ok == 1 ? '' : 's'} to ${target.name} (Pictures\\Nexus)${failed > 0 ? ' · $failed failed' : ''}';
+      if (failed == 0) _picked.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = _items;
+    final pcs = _pcs;
+    if (_target != null && !pcs.any((p) => p.id == _target)) _target = null;
+    return Scaffold(
+      backgroundColor: bg,
+      appBar: AppBar(
+        backgroundColor: bg,
+        foregroundColor: white,
+        title: Text(_picked.isEmpty ? 'Photos' : '${_picked.length} ticked'),
+        actions: [
+          if (_picked.isNotEmpty)
+            IconButton(tooltip: 'Clear', icon: const Icon(Icons.close), onPressed: () => setState(_picked.clear)),
+        ],
+      ),
+      body: Column(children: [
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(_error!, style: const TextStyle(color: bad)),
+              const SizedBox(height: 8),
+              Row(children: [
+                _SecondaryButton(label: 'Turn on', onPressed: () => node.askAllFiles()),
+                const SizedBox(width: 8),
+                _SecondaryButton(label: 'Try again', onPressed: _load),
+              ]),
+            ]),
+          ),
+        if (items == null && _error == null) const Padding(padding: EdgeInsets.all(24), child: Text('Finding photos…')),
+        if (items != null) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+            child: Wrap(spacing: 8, runSpacing: 6, children: [
+              _SecondaryButton(label: 'Tick today', onPressed: () => _tickSince(const Duration(days: 1))),
+              _SecondaryButton(label: 'Last 7 days', onPressed: () => _tickSince(const Duration(days: 7))),
+            ]),
+          ),
+          Expanded(
+            child: GridView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 4, mainAxisSpacing: 3, crossAxisSpacing: 3),
+              itemCount: items.length,
+              itemBuilder: (_, i) {
+                final p = items[i];
+                final on = _picked.contains(p.path);
+                return GestureDetector(
+                  onTap: () => setState(() => on ? _picked.remove(p.path) : _picked.add(p.path)),
+                  child: Stack(fit: StackFit.expand, children: [
+                    Image.file(File(p.path), fit: BoxFit.cover, cacheWidth: 256, gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => Container(color: box, child: const Icon(Icons.image, color: off))),
+                    if (on) Container(decoration: BoxDecoration(border: Border.all(color: accent, width: 4))),
+                    if (on)
+                      const Positioned(
+                        right: 4,
+                        top: 4,
+                        child: CircleAvatar(radius: 11, backgroundColor: accent, child: Icon(Icons.check, size: 15, color: white)),
+                      ),
+                  ]),
+                );
+              },
+            ),
+          ),
+          if (_picked.isNotEmpty)
+            Container(
+              color: box,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (pcs.isEmpty) const Text('No PC is online right now.', style: TextStyle(color: off)),
+                Wrap(spacing: 8, runSpacing: 6, children: [
+                  for (final p in pcs)
+                    ChoiceChip(
+                      label: Text(node.isMain(p) ? '★ ${p.name}' : p.name),
+                      selected: _target == p.id,
+                      selectedColor: accent,
+                      onSelected: (_) => setState(() => _target = p.id),
+                    ),
+                ]),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: accent, minimumSize: const Size(0, 48)),
+                    onPressed: _sending || pcs.isEmpty ? null : _send,
+                    child: Text('Send ${_picked.length} to PC'),
+                  ),
+                ),
+              ]),
+            ),
+          if (_note != null) Padding(padding: const EdgeInsets.all(8), child: Text(_note!, style: const TextStyle(fontSize: 13))),
+        ],
       ]),
     );
   }
