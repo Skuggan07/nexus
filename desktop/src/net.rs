@@ -393,10 +393,21 @@ pub fn start_server(me: Arc<Identity>, shared: SharedState, dir: PathBuf, prefer
 }
 
 fn handle(stream: TcpStream, me: &Arc<Identity>, shared: &SharedState, dir: &Path) {
+    let from = stream.peer_addr().ok().map(|a| a.ip());
     let Ok(mut c) = Conn::new(stream, Duration::from_secs(15)) else { return };
     match c.recv() {
         Ok(Msg::Ping { id, nonce }) => {
-            let key = lock(shared).paired.iter().find(|p| p.id == id).map(|p| p.public_key.clone());
+            let key = {
+                let mut s = lock(shared);
+                let key = s.paired.iter().find(|p| p.id == id).map(|p| p.public_key.clone());
+                // A paired device checking on us: remember where it is now, so we can reach it
+                // even if its address changed and its announcements don't arrive. Only a hint:
+                // our own check still verifies its key before it counts as online.
+                if let (Some(_), Some(ip)) = (&key, from) {
+                    s.ping_hints.insert(id.clone(), ip);
+                }
+                key
+            };
             let reply = match (key.as_deref().and_then(identity::decode_public), hex::decode(&nonce)) {
                 (Some(pk), Ok(n)) => {
                     let ss = me.secret.diffie_hellman(&pk);
@@ -2190,23 +2201,27 @@ pub fn start_status_checker(me: Arc<Identity>, shared: SharedState, dir: PathBuf
     // "Last seen" times are written to disk about once a minute, not on every check.
     let mut last_save = Instant::now();
     loop {
-        let targets: Vec<(PairedPeer, Option<SocketAddr>)> = {
+        let targets: Vec<(PairedPeer, Option<SocketAddr>, Option<SocketAddr>)> = {
             let s = lock(&shared);
             s.paired
                 .iter()
                 .map(|p| {
+                    let last: Option<SocketAddr> = p.last_addr.as_deref().and_then(|a| a.parse().ok());
                     let addr = s
                         .seen
                         .get(&p.id)
                         .filter(|x| x.fresh())
                         .map(|x| SocketAddr::new(x.addr, x.tcp_port))
-                        .or_else(|| p.last_addr.as_deref().and_then(|a| a.parse().ok()));
-                    (p.clone(), addr)
+                        .or(last);
+                    // Where it last reached us from, on its usual port.
+                    let port = addr.map(|a| a.port()).unwrap_or(DEFAULT_TCP_PORT);
+                    let hint = s.ping_hints.get(&p.id).map(|ip| SocketAddr::new(*ip, port)).filter(|h| Some(*h) != addr);
+                    (p.clone(), addr, hint)
                 })
                 .collect()
         };
-        for (p, addr) in targets {
-            let Some(addr) = addr else { continue };
+        for (p, addr, hint) in targets {
+            let Some(mut addr) = addr.or(hint) else { continue };
             // Phones saving battery in the background are only checked about once a minute.
             let resting = matches!(
                 lock(&shared).checks.get(&p.id),
@@ -2215,7 +2230,16 @@ pub fn start_status_checker(me: Arc<Identity>, shared: SharedState, dir: PathBuf
             if resting {
                 continue;
             }
-            let result = ping(&me, &p, addr);
+            let mut result = ping(&me, &p, addr);
+            if result.is_err() {
+                if let Some(h) = hint.filter(|h| *h != addr) {
+                    if let Ok(r) = ping(&me, &p, h) {
+                        lock(&shared).log(format!("{} has a new address ({}) — found it", p.name, h.ip()));
+                        addr = h;
+                        result = Ok(r);
+                    }
+                }
+            }
             let mut s = lock(&shared);
             let was_ok = matches!(s.checks.get(&p.id), Some(Check::Ok { .. }));
             match result {

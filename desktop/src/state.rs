@@ -122,6 +122,8 @@ pub struct Shared {
     pub clip_last: String,
     /// What each PC said about being woken (ready, wifi, off, unknown), by device id.
     pub wake_hints: HashMap<String, String>,
+    /// Where each paired device last reached us from (its address may have changed).
+    pub ping_hints: HashMap<String, std::net::IpAddr>,
     /// Devices we just sent a wake signal to, and when.
     pub waking: HashMap<String, Instant>,
     /// Devices that did not wake up after the last try.
@@ -149,6 +151,7 @@ impl Shared {
             share_clipboard: true,
             clip_last: String::new(),
             wake_hints: HashMap::new(),
+            ping_hints: HashMap::new(),
             waking: HashMap::new(),
             wake_failed: std::collections::HashSet::new(),
             my_labels: crate::labels::Labels::default(),
