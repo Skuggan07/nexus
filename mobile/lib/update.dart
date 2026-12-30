@@ -32,6 +32,12 @@ class Updater extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// A short, readable reason from an error.
+  static String _short(Object e) {
+    final t = '$e'.replaceFirst('Exception: ', '').split('\n').first;
+    return t.length > 80 ? '${t.substring(0, 80)}…' : t;
+  }
+
   Future<void> check() async {
     if (phase == UpdatePhase.checking || phase == UpdatePhase.downloading) return;
     _set(UpdatePhase.checking);
@@ -41,6 +47,14 @@ class Updater extends ChangeNotifier {
       req.headers.set(HttpHeaders.userAgentHeader, 'Nexus-updater');
       req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
       final res = await req.close().timeout(const Duration(seconds: 20));
+      if (res.statusCode == 403 || res.statusCode == 429) {
+        _set(UpdatePhase.failed, msg: "GitHub's limit for update checks was reached — try again in about an hour");
+        return;
+      }
+      if (res.statusCode != 200) {
+        _set(UpdatePhase.failed, msg: 'GitHub answered with error ${res.statusCode} — try again later');
+        return;
+      }
       final body = await res.transform(utf8.decoder).join();
       final v = jsonDecode(body);
       final tag = v is Map ? '${v['tag_name'] ?? ''}' : '';
@@ -60,7 +74,7 @@ class Updater extends ChangeNotifier {
         _set(UpdatePhase.upToDate);
       }
     } catch (e) {
-      _set(UpdatePhase.failed, msg: 'Could not reach GitHub');
+      _set(UpdatePhase.failed, msg: 'Could not reach GitHub (${_short(e)})');
     } finally {
       client.close();
     }
@@ -103,7 +117,7 @@ class Updater extends ChangeNotifier {
         _set(UpdatePhase.available, msg: 'Could not start the installer. Try again.');
       }
     } catch (e) {
-      _set(UpdatePhase.available, msg: 'Download failed — try again.');
+      _set(UpdatePhase.available, msg: 'Download failed (${_short(e)}) — try again.');
     } finally {
       client.close();
     }

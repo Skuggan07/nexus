@@ -100,7 +100,13 @@ fn latest() -> Result<Option<(u32, String, u64)>, String> {
         .set("User-Agent", "Nexus-updater")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+        .map_err(|e| match e {
+            ureq::Error::Status(403 | 429, _) => {
+                "GitHub's limit for update checks was reached — try again in about an hour".to_string()
+            }
+            ureq::Error::Status(code, _) => format!("GitHub answered with error {code} — try again later"),
+            e => format!("Could not reach GitHub: {e}"),
+        })?;
     let v: serde_json::Value =
         serde_json::from_reader(resp.into_reader()).map_err(|_| "GitHub sent an unexpected answer".to_string())?;
     let Some(n) = v["tag_name"].as_str().and_then(|t| t.strip_prefix("build-")).and_then(|n| n.parse::<u32>().ok())
